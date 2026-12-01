@@ -19,6 +19,8 @@ High-performance, native Windows local development environment manager rewritten
 - **Laragon-style scope** — Dotnet terminals put the active versions first on PATH, independent of the system PATH order.
 - **Classic Windows 7 style desktop UI** — services, projects, hosts, PHP config, diagnostics and logs.
 
+- **Self-update** — `dotnet self-update` installs the latest release (SHA-256 verified) and restarts the tray app; `--ver 0.2.0` up/downgrades to a specific version, `--check` only looks.
+
 See [docs/TOOL-DISCOVERY.md](docs/TOOL-DISCOVERY.md) for how discovery and switching work.
 
 ```powershell

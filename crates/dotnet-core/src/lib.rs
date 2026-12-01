@@ -8,6 +8,7 @@ pub mod error;
 pub mod installation;
 pub mod models;
 pub mod persistence;
+pub mod selfupdate;
 pub mod services;
 
 pub use error::{CoreError, Result};

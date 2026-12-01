@@ -103,6 +103,18 @@ enum Commands {
         /// Preset name ('development' or 'production')
         preset: String,
     },
+    /// Update Dotnet itself from GitHub Releases (latest, or a specific version to up/downgrade)
+    SelfUpdate {
+        /// Only report whether a newer version exists; do not install
+        #[arg(long)]
+        check: bool,
+        /// Install this exact version (e.g. 0.2.0) instead of the latest; allows downgrades
+        #[arg(long = "ver")]
+        ver: Option<String>,
+        /// Reinstall even when already on that version
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -200,6 +212,9 @@ enum ProjectAction {
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
+    if let Ok(dir) = dotnet_core::selfupdate::install_dir() {
+        dotnet_core::selfupdate::cleanup_old_files(&dir);
+    }
 
     let cli = Cli::parse();
 
@@ -297,6 +312,9 @@ async fn main() -> anyhow::Result<()> {
                     println!("Unknown nginx action: {}. Use: test, reload, stop", action);
                 }
             }
+        }
+        Some(Commands::SelfUpdate { check, ver, force }) => {
+            run_self_update(check, ver.as_deref(), force).await?;
         }
         Some(Commands::Tools { action, id, ver }) => {
             run_tools_command(action.as_deref(), id, ver).await?;
@@ -1090,5 +1108,112 @@ async fn run_interactive_cli_dashboard() -> anyhow::Result<()> {
         let _ = std::io::stdin().read_line(&mut pause);
     }
 
+    Ok(())
+}
+
+const APP_ADDR: &str = "127.0.0.1:4040";
+
+fn app_is_running() -> bool {
+    let addr: std::net::SocketAddr = APP_ADDR.parse().expect("valid addr");
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+}
+
+/// Ask a running desktop app to exit and wait (up to ~6s) until its port is free.
+fn stop_running_app() -> bool {
+    use std::io::Write;
+    if !app_is_running() {
+        return false;
+    }
+    if let Ok(mut s) = std::net::TcpStream::connect(APP_ADDR) {
+        let _ = s.write_all(
+            b"POST /api/app/exit HTTP/1.1
+Host: 127.0.0.1:4040
+Content-Length: 0
+Connection: close
+
+",
+        );
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if !app_is_running() {
+            break;
+        }
+    }
+    true
+}
+
+fn start_app(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = dir.join("dotnet-app.exe");
+    if let Err(e) = std::process::Command::new(&exe)
+        .arg("--minimized")
+        .current_dir(dir)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn()
+    {
+        eprintln!("Could not restart {}: {e}", exe.display());
+    }
+}
+
+async fn run_self_update(check_only: bool, ver: Option<&str>, force: bool) -> anyhow::Result<()> {
+    use dotnet_core::selfupdate::{self, CURRENT_VERSION};
+
+    println!("Current version: v{CURRENT_VERSION}");
+    let info = selfupdate::check(ver).await?;
+    println!("Target version:  {}", info.tag);
+
+    match (info.relation.as_str(), ver.is_some(), force) {
+        ("same", _, false) => {
+            println!("Already on {}. Use --force to reinstall.", info.tag);
+            return Ok(());
+        }
+        ("older", false, _) => {
+            println!("Installed build is newer than the latest release. Nothing to do.");
+            return Ok(());
+        }
+        _ => {}
+    }
+    if check_only {
+        if info.is_newer() {
+            println!("Update available. Run `dotnet self-update` to install it.");
+        }
+        return Ok(());
+    }
+    if info.relation == "older" {
+        println!("Note: this is a downgrade.");
+    }
+
+    let dir = selfupdate::install_dir()?;
+    let was_running = stop_running_app();
+    if was_running {
+        println!("Stopped running Dotnet app.");
+    }
+
+    let mut last = -1i64;
+    let result = selfupdate::apply(&info, &dir, |pct| {
+        let step = (pct / 10.0) as i64;
+        if step != last {
+            last = step;
+            println!("Downloading... {:.0}%", pct);
+        }
+    })
+    .await;
+
+    match result {
+        Ok(n) => println!("Installed {} ({n} files) into {}", info.tag, dir.display()),
+        Err(e) => {
+            if was_running {
+                start_app(&dir);
+            }
+            return Err(e.into());
+        }
+    }
+    if was_running {
+        start_app(&dir);
+        println!("Dotnet app restarted.");
+    }
     Ok(())
 }
