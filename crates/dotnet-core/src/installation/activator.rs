@@ -197,7 +197,7 @@ impl ToolActivator {
         let wanted = canonical_key(bin_dir);
         let first_hit = effective_path_dirs()
             .into_iter()
-            .find(|dir| dir.join(spec.exe).is_file())?;
+            .find(|dir| spec.find_exe(dir).is_some())?;
         if canonical_key(&first_hit) == wanted {
             None
         } else {

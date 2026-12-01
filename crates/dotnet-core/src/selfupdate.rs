@@ -10,7 +10,6 @@ use crate::discovery::version::compare_versions;
 use crate::error::{CoreError, Result};
 use crate::installation::{SafeExtractor, ToolDownloader};
 use serde::Serialize;
-use serde_json::Value;
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,7 +27,6 @@ pub struct UpdateInfo {
     pub tag: String,
     pub asset_url: String,
     pub sha256: String,
-    pub notes: String,
     /// Relative to the running build: `newer`, `same` or `older`.
     pub relation: String,
 }
@@ -48,67 +46,58 @@ fn repo_slug() -> Result<String> {
 }
 
 /// Look up the latest release, or a specific one (`Some("0.2.0")` / `Some("v0.2.0")`).
+///
+/// Deliberately avoids `api.github.com` (60 requests/hour per IP, shared with the tool version
+/// catalogs). The `releases/latest` page redirects to the newest tag, and release assets are
+/// plain downloads, so neither counts against the API quota.
 pub async fn check(target: Option<&str>) -> Result<UpdateInfo> {
     let slug = repo_slug()?;
-    let url = match target.map(|t| t.trim().trim_start_matches('v')) {
-        Some(v) if !v.is_empty() => {
-            format!("https://api.github.com/repos/{slug}/releases/tags/v{v}")
-        }
-        _ => format!("https://api.github.com/repos/{slug}/releases/latest"),
+    let tag = match target.map(|t| t.trim().trim_start_matches('v')) {
+        Some(v) if !v.is_empty() => format!("v{v}"),
+        _ => latest_tag(&slug).await?,
     };
-
-    let mut req = RemoteCatalog::client()?
-        .get(&url)
-        .header("Accept", "application/vnd.github+json");
-    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
-        if !token.trim().is_empty() {
-            req = req.bearer_auth(token.trim());
-        }
+    let base = format!("https://github.com/{slug}/releases/download/{tag}");
+    let checksums = RemoteCatalog::client()?
+        .get(format!("{base}/checksums.txt"))
+        .send()
+        .await?;
+    if checksums.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(CoreError::Validation(format!(
+            "Release '{tag}' not found or has no checksums.txt"
+        )));
     }
-    let resp = req.send().await?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(CoreError::Validation(match target {
-            Some(t) => format!("Release '{t}' not found"),
-            None => "No published release found".into(),
-        }));
-    }
-    if matches!(
-        resp.status(),
-        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
-    ) {
-        return Err(CoreError::Validation(
-            "GitHub API rate limit reached. Retry later or set GITHUB_TOKEN.".into(),
-        ));
-    }
-    let release: Value = serde_json::from_slice(&resp.error_for_status()?.bytes().await?)?;
-    parse_release(&release)
+    let checksums = checksums.error_for_status()?.text().await?;
+    build_info(&tag, &base, &checksums)
 }
 
-fn parse_release(release: &Value) -> Result<UpdateInfo> {
-    let tag = release["tag_name"].as_str().unwrap_or_default().to_string();
+async fn latest_tag(slug: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .user_agent(concat!("Dotnet-DevManager/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(25))
+        .build()?;
+    let resp = client
+        .get(format!("https://github.com/{slug}/releases/latest"))
+        .send()
+        .await?;
+    resp.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|loc| loc.rsplit_once("/tag/").map(|(_, t)| t.trim().to_string()))
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| CoreError::Validation("No published release found".into()))
+}
+
+fn build_info(tag: &str, base: &str, checksums: &str) -> Result<UpdateInfo> {
     let version = tag.trim_start_matches('v').to_string();
     if version.is_empty() {
         return Err(CoreError::Validation("Release has no tag name".into()));
     }
-
-    let assets = release["assets"].as_array().cloned().unwrap_or_default();
     let zip_name = format!("Dotnet-v{version}-win-x64.zip");
-    let zip = assets
-        .iter()
-        .find(|a| a["name"].as_str() == Some(zip_name.as_str()))
-        .ok_or_else(|| CoreError::Validation(format!("Release {tag} has no asset {zip_name}")))?;
-    let asset_url = zip["browser_download_url"]
-        .as_str()
-        .ok_or_else(|| CoreError::Validation("Asset has no download URL".into()))?
-        .to_string();
-
-    // Prefer the digest GitHub computed itself; fall back to the release's checksums.txt.
-    let sha256 = zip["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .map(str::to_lowercase)
-        .unwrap_or_default();
-
+    let sha256 = parse_checksum(checksums, &zip_name).ok_or_else(|| {
+        CoreError::Validation(format!("No SHA-256 published for {zip_name}; refusing"))
+    })?;
     Ok(UpdateInfo {
         relation: match compare_versions(&version, CURRENT_VERSION) {
             Ordering::Greater => "newer",
@@ -116,36 +105,11 @@ fn parse_release(release: &Value) -> Result<UpdateInfo> {
             Ordering::Less => "older",
         }
         .into(),
+        asset_url: format!("{base}/{zip_name}"),
         version,
-        tag,
-        asset_url,
+        tag: tag.to_string(),
         sha256,
-        notes: release["body"].as_str().unwrap_or_default().to_string(),
     })
-}
-
-/// Fill in `info.sha256` from the release's `checksums.txt` when GitHub exposed no digest.
-async fn ensure_checksum(info: &mut UpdateInfo) -> Result<()> {
-    if !info.sha256.is_empty() {
-        return Ok(());
-    }
-    let url = info
-        .asset_url
-        .rsplit_once('/')
-        .map(|(base, _)| format!("{base}/checksums.txt"))
-        .unwrap_or_default();
-    let text = RemoteCatalog::client()?
-        .get(&url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let name = info.asset_url.rsplit('/').next().unwrap_or_default();
-    info.sha256 = parse_checksum(&text, name).ok_or_else(|| {
-        CoreError::Validation("No SHA-256 published for this release; refusing to install".into())
-    })?;
-    Ok(())
 }
 
 /// Directory holding the running executable.
@@ -161,8 +125,6 @@ pub async fn apply<F>(info: &UpdateInfo, dest_dir: &Path, progress: F) -> Result
 where
     F: FnMut(f64),
 {
-    let mut info = info.clone();
-    ensure_checksum(&mut info).await?;
     let hosts: Vec<String> = ALLOWED_HOSTS.iter().map(|h| h.to_string()).collect();
     let zip = ToolDownloader::download(&info.asset_url, &info.sha256, &hosts, progress).await?;
 
@@ -234,36 +196,32 @@ pub fn cleanup_old_files(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn release(tag: &str, digest: Option<&str>) -> Value {
-        let v = tag.trim_start_matches('v');
-        let mut asset = json!({
-            "name": format!("Dotnet-v{v}-win-x64.zip"),
-            "browser_download_url": format!("https://github.com/o/r/releases/download/{tag}/Dotnet-v{v}-win-x64.zip"),
-        });
-        if let Some(d) = digest {
-            asset["digest"] = json!(format!("sha256:{d}"));
-        }
-        json!({ "tag_name": tag, "body": "notes", "assets": [asset] })
-    }
+    const SUMS: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Dotnet-v999.0.0-win-x64.zip
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  dotnet.exe
+";
 
     #[test]
-    fn parses_release_and_orders_versions() {
-        let newer = parse_release(&release("v999.0.0", Some("ABCD"))).unwrap();
+    fn builds_info_and_orders_versions() {
+        let newer = build_info(
+            "v999.0.0",
+            "https://github.com/o/r/releases/download/v999.0.0",
+            SUMS,
+        )
+        .unwrap();
         assert_eq!(newer.version, "999.0.0");
-        assert_eq!(newer.sha256, "abcd");
+        assert_eq!(newer.sha256, "a".repeat(64));
+        assert!(newer.asset_url.ends_with("/Dotnet-v999.0.0-win-x64.zip"));
         assert!(newer.is_newer());
-        assert_eq!(
-            parse_release(&release("v0.0.1", None)).unwrap().relation,
-            "older"
-        );
     }
 
     #[test]
-    fn rejects_release_without_zip_asset() {
-        let r = json!({ "tag_name": "v1.0.0", "assets": [] });
-        assert!(parse_release(&r).is_err());
+    fn rejects_release_without_zip_checksum() {
+        assert!(build_info(
+            "v1.0.0",
+            "https://github.com/o/r/releases/download/v1.0.0",
+            SUMS
+        )
+        .is_err());
     }
 
     #[test]

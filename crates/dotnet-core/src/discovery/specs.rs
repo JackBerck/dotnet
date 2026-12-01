@@ -17,6 +17,8 @@ pub struct ToolSpec {
     pub category: &'static str,
     /// Main executable file name (e.g. `node.exe`).
     pub exe: &'static str,
+    /// Alternative executable names accepted in place of `exe` (e.g. `memurai.exe`).
+    pub exe_aliases: &'static [&'static str],
     /// Bin directories relative to the install root, tried in order (`"."` = root itself).
     pub bin_candidates: &'static [&'static str],
     /// Extra directories relative to the bin dir that belong on PATH (e.g. Python `Scripts`).
@@ -31,6 +33,14 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// Look up a spec by tool id.
+    /// The main executable (or an alias) inside `dir`, if present.
+    pub fn find_exe(&self, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::iter::once(self.exe)
+            .chain(self.exe_aliases.iter().copied())
+            .map(|name| dir.join(name))
+            .find(|p| p.is_file())
+    }
+
     pub fn find(id: &str) -> Option<&'static ToolSpec> {
         TOOL_SPECS.iter().find(|s| s.id.eq_ignore_ascii_case(id))
     }
@@ -42,6 +52,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Node.js",
         category: "language",
         exe: "node.exe",
+        exe_aliases: &[],
         bin_candidates: &["."],
         extra_bins: &[],
         version_args: &["--version"],
@@ -64,6 +75,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "PHP",
         category: "language",
         exe: "php.exe",
+        exe_aliases: &[],
         bin_candidates: &["."],
         extra_bins: &[],
         version_args: &["-v"],
@@ -84,6 +96,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Python",
         category: "language",
         exe: "python.exe",
+        exe_aliases: &[],
         bin_candidates: &[".", "tools"],
         extra_bins: &["Scripts"],
         version_args: &["--version"],
@@ -103,6 +116,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Go",
         category: "language",
         exe: "go.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["version"],
@@ -120,6 +134,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Java (JDK)",
         category: "language",
         exe: "java.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["-version"],
@@ -140,6 +155,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Bun",
         category: "language",
         exe: "bun.exe",
+        exe_aliases: &[],
         bin_candidates: &[".", "bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -155,6 +171,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Deno",
         category: "language",
         exe: "deno.exe",
+        exe_aliases: &[],
         bin_candidates: &[".", "bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -170,6 +187,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Ruby",
         category: "language",
         exe: "ruby.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -181,6 +199,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Rust (rustc)",
         category: "language",
         exe: "rustc.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -192,6 +211,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Git",
         category: "vcs",
         exe: "git.exe",
+        exe_aliases: &[],
         bin_candidates: &["cmd", "bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -209,6 +229,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Composer",
         category: "package-manager",
         exe: "composer.bat",
+        exe_aliases: &[],
         bin_candidates: &[".", "bin"],
         extra_bins: &[],
         version_args: &["--version", "--no-ansi"],
@@ -225,6 +246,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Nginx",
         category: "web-server",
         exe: "nginx.exe",
+        exe_aliases: &[],
         bin_candidates: &["."],
         extra_bins: &[],
         version_args: &["-v"],
@@ -242,6 +264,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Apache httpd",
         category: "web-server",
         exe: "httpd.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["-v"],
@@ -258,6 +281,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "MySQL",
         category: "database",
         exe: "mysqld.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -278,6 +302,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "MariaDB",
         category: "database",
         exe: "mariadbd.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -293,6 +318,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "PostgreSQL",
         category: "database",
         exe: "postgres.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -309,6 +335,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Redis / Memurai",
         category: "database",
         exe: "redis-server.exe",
+        exe_aliases: &["memurai.exe"],
         bin_candidates: &["."],
         extra_bins: &[],
         version_args: &["--version"],
@@ -325,6 +352,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "MongoDB",
         category: "database",
         exe: "mongod.exe",
+        exe_aliases: &[],
         bin_candidates: &["bin"],
         extra_bins: &[],
         version_args: &["--version"],
@@ -336,6 +364,7 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         display_name: "Mailpit",
         category: "utility",
         exe: "mailpit.exe",
+        exe_aliases: &[],
         bin_candidates: &["."],
         extra_bins: &[],
         version_args: &["version"],

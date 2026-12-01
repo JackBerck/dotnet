@@ -91,7 +91,7 @@ impl SystemScanner {
             for dir in path_dirs {
                 if is_ignored_path_dir(dir)
                     || is_nested_runtime_dir(spec, dir)
-                    || !dir.join(spec.exe).is_file()
+                    || spec.find_exe(dir).is_none()
                 {
                     continue;
                 }
@@ -122,8 +122,7 @@ fn resolve_root(spec: &ToolSpec, root: &Path) -> Option<(PathBuf, String, PathBu
         } else {
             canonical.join(bin)
         };
-        let exe = bin_dir.join(spec.exe);
-        if exe.is_file() {
+        if let Some(exe) = spec.find_exe(&bin_dir) {
             return Some((canonical, (*bin).to_string(), exe));
         }
     }
