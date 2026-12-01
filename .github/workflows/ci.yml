@@ -1,11 +1,35 @@
-name: CI
+# CI + automatic release for the master branch.
+#
+#   push to master        -> fmt + clippy + tests -> (all green) -> version bump, tag, GitHub Release
+#   pull request → master -> fmt + clippy + tests + release build check (no release)
+#   manual run            -> same as push, with an optional forced bump (patch / minor / major)
+#
+# Version bump rules live in scripts/next-version.sh and are documented in docs/RELEASING.md.
+name: CI / Release
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (auto = derive from commit messages)"
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,102 +37,133 @@ env:
 
 jobs:
   format:
-    name: Code Formatting
+    name: Formatting
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-
-      - name: Check code formatting
+      - name: cargo fmt --check
         run: cargo fmt --all --check
 
   clippy:
-    name: Clippy Linter
+    name: Clippy
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-
-      - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run clippy checks
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: Unit & Integration Tests
+    name: Tests
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --workspace
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run workspace tests
-        run: cargo test --workspace --verbose
-
-  build:
-    name: Release Build & Size Verification
+  build-check:
+    name: Release build (PR check)
+    if: github.event_name == 'pull_request'
     runs-on: windows-latest
     needs: [format, clippy, test]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Package (no release)
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -NoSystemIntegration
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-pr-${{ github.event.pull_request.number }}
+          path: dist/*.zip
+          retention-days: 7
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+  release:
+    name: Tag & Release
+    # Only after every check is green, and only for master.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: [format, clippy, test]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-master
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Determine next version
+        id: version
+        shell: bash
+        env:
+          BUMP_INPUT: ${{ github.event.inputs.bump || 'auto' }}
+        run: bash scripts/next-version.sh
 
-      - name: Build release binaries
-        run: cargo build --release --workspace
+      - name: Stamp version into Cargo.toml
+        if: steps.version.outputs.skip != 'true'
+        shell: bash
+        run: |
+          sed -i '/^\[workspace\.package\]/,/^\[/ s/^version *= *".*"/version = "${{ steps.version.outputs.version }}"/' Cargo.toml
+          grep -A2 '^\[workspace.package\]' Cargo.toml
 
-      - name: Verify release binaries
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.version.outputs.skip != 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.version.outputs.skip != 'true'
+
+      - name: Build & package
+        if: steps.version.outputs.skip != 'true'
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -Version "${{ steps.version.outputs.version }}" -NoSystemIntegration
+
+      - name: Checksums
+        if: steps.version.outputs.skip != 'true'
         shell: pwsh
         run: |
-          $dirs = @("target/x86_64-pc-windows-msvc/release", "target/release")
-          $found = $null
-          foreach ($d in $dirs) {
-              if (Test-Path "$d/dotnet-cli.exe") { $found = $d; break }
-          }
-          if (-not $found) { throw "Could not find release binaries in target directories: $dirs" }
+          $files = @(Get-ChildItem "dist\*.zip") + @(Get-ChildItem "dist\Dotnet-Rust-win-x64\dotnet.exe", "dist\Dotnet-Rust-win-x64\dotnet-app.exe")
+          $files | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content "dist\checksums.txt" -Encoding utf8
+          Get-Content "dist\checksums.txt"
 
-          if ($found -ne "target/release") {
-              New-Item -ItemType Directory -Force -Path "target/release" | Out-Null
-              Copy-Item "$found/dotnet-cli.exe" "target/release/dotnet-cli.exe" -Force
-              Copy-Item "$found/dotnet-app.exe" "target/release/dotnet-app.exe" -Force
-          }
-
-          $cli = "target/release/dotnet-cli.exe"
-          $app = "target/release/dotnet-app.exe"
-          if (-not (Test-Path $cli)) { throw "Missing $cli" }
-          if (-not (Test-Path $app)) { throw "Missing $app" }
-          $cliSize = [math]::Round((Get-Item $cli).Length / 1MB, 2)
-          $appSize = [math]::Round((Get-Item $app).Length / 1MB, 2)
-          Write-Host "dotnet-cli.exe size: $cliSize MB ($cli)"
-          Write-Host "dotnet-app.exe size: $appSize MB ($app)"
-
-      - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Create tag & GitHub Release
+        if: steps.version.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
         with:
-          name: windows-binaries
-          path: |
-            target/release/dotnet-cli.exe
-            target/release/dotnet-app.exe
-          if-no-files-found: error
-          retention-days: 7
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Dotnet ${{ steps.version.outputs.tag }}
+          body_path: ${{ steps.version.outputs.notes_file }}
+          files: |
+            dist/Dotnet-${{ steps.version.outputs.tag }}-win-x64.zip
+            dist/Dotnet-Rust-win-x64/dotnet.exe
+            dist/Dotnet-Rust-win-x64/dotnet-app.exe
+            dist/checksums.txt
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: true
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.version.outputs.skip }}" = "true" ]; then
+            echo "### No release" >> "$GITHUB_STEP_SUMMARY"
+            echo "Nothing new since the last tag, or skipped via [skip release]." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Released ${{ steps.version.outputs.tag }} (${{ steps.version.outputs.bump }})" >> "$GITHUB_STEP_SUMMARY"
+            echo "Previous: ${{ steps.version.outputs.previous }}" >> "$GITHUB_STEP_SUMMARY"
+          fi

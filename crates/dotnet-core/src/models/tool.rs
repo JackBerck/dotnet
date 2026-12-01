@@ -23,6 +23,10 @@ pub struct ToolManifest {
     #[serde(rename = "postInstall", default)]
     pub post_install: Vec<PostInstallOp>,
     pub verify: Option<ToolVerify>,
+    /// Allow installing archives for which upstream publishes no SHA-256 (HTTPS + host
+    /// allow-list still apply).
+    #[serde(rename = "allowUnverified", default)]
+    pub allow_unverified: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -34,6 +38,15 @@ pub struct ToolVersion {
     pub version: String,
     pub variant: Option<String>,
     pub source: ToolSource,
+    /// Long-term-support release.
+    #[serde(default)]
+    pub lts: bool,
+    /// Free-form channel label shown in the UI (e.g. `LTS (Jod)`, `8.4 branch`).
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Release date (ISO `YYYY-MM-DD`) when known.
+    #[serde(default)]
+    pub date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,9 +54,16 @@ pub struct ToolSource {
     #[serde(rename = "type")]
     pub source_type: String,
     pub url: String,
+    #[serde(default)]
     pub sha256: String,
     #[serde(rename = "stripRoot", default)]
     pub strip_root: bool,
+    /// File name for `single-file` sources (defaults to the URL's last segment).
+    #[serde(rename = "fileName", default)]
+    pub file_name: Option<String>,
+    /// URL of a checksum file resolved lazily at install time when `sha256` is empty.
+    #[serde(rename = "checksumUrl", default)]
+    pub checksum_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

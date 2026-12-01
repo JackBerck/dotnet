@@ -129,6 +129,7 @@ mod tests {
                 },
             ],
             verify: None,
+            allow_unverified: false,
         };
 
         PostInstallRunner::run(&manifest, install_path).unwrap();

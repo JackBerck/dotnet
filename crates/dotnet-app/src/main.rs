@@ -2,12 +2,12 @@
 //! Dotnet Desktop GUI, System Tray & API Engine runner.
 
 pub mod dashboard;
+pub mod jobs;
 pub mod service_manager;
 pub mod ui;
 
 use anyhow::{Context, Result};
 use dashboard::{DashboardServer, DashboardState};
-use dotnet_core::installation::adopt_scanner::AdoptExistingScanner;
 use dotnet_core::installation::store::InstalledToolStore;
 use dotnet_core::persistence::AppPaths;
 use dotnet_core::services::nginx_manager::NginxManager;
@@ -28,6 +28,7 @@ use wry::WebViewBuilder;
 
 const SINGLE_INSTANCE_MUTEX: &str = "Global\\Dotnet_SingleInstance_Mutex";
 const DEFAULT_PORT: u16 = 4040;
+const SYNC_INTERVAL_SECS: u64 = 10 * 60;
 
 #[derive(Debug)]
 struct CliArgs {
@@ -68,8 +69,9 @@ fn main() -> Result<()> {
     let args = parse_args();
     info!("Parsed CLI arguments: {:?}", args);
 
-    // 1. If an instance is already running on this port or window is active, restore it and exit cleanly
-    if restore_existing_instance(args.port) {
+    // 1. If an instance is already running on this port or window is active, restore it and exit cleanly.
+    //    Headless engines (CI, scripting, a second API port) never take over the desktop window.
+    if !args.headless && restore_existing_instance(args.port) {
         info!("Existing Dotnet instance found and restored. Exiting cleanly.");
         return Ok(());
     }
@@ -84,8 +86,13 @@ fn main() -> Result<()> {
         warn!("Administrator elevation declined. Continuing in standard user mode...");
     }
 
-    // 3. Single-instance check
-    let _single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX) {
+    // 3. Single-instance check (desktop mode only)
+    let mutex_name = if args.headless {
+        format!("Local\\Dotnet_Headless_{}", args.port)
+    } else {
+        SINGLE_INSTANCE_MUTEX.to_string()
+    };
+    let _single_instance = match SingleInstanceGuard::acquire(&mutex_name) {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             info!(
@@ -118,19 +125,6 @@ fn main() -> Result<()> {
     let php_config_manager = Arc::new(Mutex::new(PhpConfigManager::new()));
     let process_tracker = Arc::new(Mutex::new(ProcessTracker::new()));
 
-    // Auto-scan and adopt pre-installed host developer tools on startup
-    {
-        let store = rt.block_on(tool_store.lock());
-        match AdoptExistingScanner::adopt_all_discovered(&store) {
-            Ok(count) => {
-                info!("Auto-adopted {count} installed local developer tools.");
-            }
-            Err(e) => {
-                warn!("Auto-adoption scanner warning: {e}");
-            }
-        }
-    }
-
     // Ensure Start Menu shortcut and Windows background autostart are registered
     ensure_system_integration();
 
@@ -161,9 +155,35 @@ fn main() -> Result<()> {
         tool_store: tool_store.clone(),
         php_config_manager: php_config_manager.clone(),
         logs: logs.clone(),
+        jobs: jobs::JobRegistry::default(),
         port: args.port,
         event_loop_proxy: proxy_opt.clone(),
     };
+
+    // Smart discovery: sync tools found on the machine now and every few minutes, so
+    // installs made outside Dotnet (nvm, scoop, Laragon, installers...) show up automatically.
+    {
+        let sync_state = dashboard_state.clone();
+        rt.spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(SYNC_INTERVAL_SECS));
+            loop {
+                interval.tick().await;
+                let store = sync_state.tool_store.lock().await.clone();
+                match tokio::task::spawn_blocking(move || dashboard::run_sync(&store)).await {
+                    Ok(Ok(report)) if report.has_changes() => {
+                        info!("Tool sync: {}", report.summary());
+                        sync_state
+                            .add_log(format!("[SYNC] Tool discovery: {}", report.summary()))
+                            .await;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => warn!("Tool sync failed: {e}"),
+                    Err(e) => warn!("Tool sync task failed: {e}"),
+                }
+            }
+        });
+    }
 
     // Spawn background HTTP API server
     let server = DashboardServer::new(dashboard_state.clone());

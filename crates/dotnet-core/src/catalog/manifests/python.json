@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "python",
+  "displayName": "Python",
+  "category": "language",
+  "homepage": "https://www.python.org/",
+  "license": "PSF-2.0",
+  "platforms": [
+    "win-x64"
+  ],
+  "prerequisites": [],
+  "allowedHosts": [
+    "api.nuget.org"
+  ],
+  "versions": [
+    {
+      "version": "3.13.1",
+      "variant": "amd64",
+      "source": {
+        "type": "zip",
+        "url": "https://api.nuget.org/v3-flatcontainer/python/3.13.1/python.3.13.1.nupkg",
+        "sha256": "",
+        "stripRoot": false
+      },
+      "channel": "Python 3.13"
+    }
+  ],
+  "layout": {
+    "binDirs": [
+      "tools"
+    ],
+    "envVars": {}
+  },
+  "postInstall": [],
+  "verify": {
+    "command": "python.exe",
+    "args": [
+      "--version"
+    ],
+    "expectRegex": "^Python (\\d+\\.\\d+\\.\\d+)"
+  },
+  "allowUnverified": true
+}

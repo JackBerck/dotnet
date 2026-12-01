@@ -1,11 +1,14 @@
 //! Embedded Lightweight HTTP Dashboard Server for Dotnet Desktop UI.
 
+use crate::jobs::JobRegistry;
 use crate::service_manager::AppServiceManager;
 use crate::ui::DASHBOARD_HTML;
 use anyhow::{anyhow, Context, Result};
-use dotnet_core::catalog::CatalogLoader;
+use dotnet_core::catalog::{CatalogLoader, RemoteCatalog};
+use dotnet_core::discovery::{compare_versions, DiscoverySync, SyncReport, ToolSpec, TOOL_SPECS};
+use dotnet_core::environment::EnvScope;
 use dotnet_core::installation::store::InstalledToolStore;
-use dotnet_core::installation::ToolInstaller;
+use dotnet_core::installation::{ToolActivator, ToolInstaller};
 use dotnet_core::models::ProjectInfo;
 use dotnet_core::persistence::AppPaths;
 use dotnet_core::services::framework_detector::FrameworkDetector;
@@ -35,6 +38,7 @@ pub struct DashboardState {
     pub tool_store: Arc<Mutex<InstalledToolStore>>,
     pub php_config_manager: Arc<Mutex<PhpConfigManager>>,
     pub logs: Arc<Mutex<Vec<String>>>,
+    pub jobs: JobRegistry,
     pub port: u16,
     pub event_loop_proxy: Option<tao::event_loop::EventLoopProxy<dotnet_windows::tray::TrayEvent>>,
 }
@@ -175,6 +179,139 @@ pub struct PhpConfigUpdatePayload {
     pub value: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ToolPathPayload {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Serialize)]
+pub struct ToolInstallView {
+    pub version: String,
+    pub path: String,
+    pub source: String,
+    pub is_active: bool,
+    pub is_managed: bool,
+}
+
+#[derive(Serialize)]
+pub struct ToolOverview {
+    pub id: String,
+    pub display_name: String,
+    pub category: String,
+    pub homepage: Option<String>,
+    /// A download catalog exists, so other versions can be installed.
+    pub installable: bool,
+    pub active_version: Option<String>,
+    pub active_path: Option<String>,
+    /// PATH dir that wins over the active version in regular (non-Dotnet) terminals.
+    pub shadowed_by: Option<String>,
+    pub installs: Vec<ToolInstallView>,
+}
+
+/// Run discovery + junction/env refresh (blocking).
+pub fn run_sync(store: &InstalledToolStore) -> dotnet_core::Result<SyncReport> {
+    let report = DiscoverySync::sync(store)?;
+    let _ = ToolActivator::ensure_junctions(store);
+    let _ = EnvScope::write_scripts(store);
+    Ok(report)
+}
+
+/// Merge discovery specs, catalog manifests and installed records into one list (blocking).
+pub fn tools_overview(store: &InstalledToolStore) -> Vec<ToolOverview> {
+    let records = store.load_all().unwrap_or_default();
+    let manifests = CatalogLoader::load_embedded().unwrap_or_default();
+
+    let mut ids: Vec<String> = TOOL_SPECS.iter().map(|s| s.id.to_string()).collect();
+    for m in &manifests {
+        if !ids.iter().any(|i| i.eq_ignore_ascii_case(&m.id)) {
+            ids.push(m.id.clone());
+        }
+    }
+
+    let mut out: Vec<ToolOverview> = ids
+        .into_iter()
+        .map(|id| {
+            let spec = ToolSpec::find(&id);
+            let manifest = manifests.iter().find(|m| m.id.eq_ignore_ascii_case(&id));
+            let mut installs: Vec<ToolInstallView> = records
+                .iter()
+                .filter(|r| r.tool_id.eq_ignore_ascii_case(&id))
+                .map(|r| ToolInstallView {
+                    version: r.version.clone(),
+                    path: r.install_path.clone(),
+                    source: r.source.clone(),
+                    is_active: r.is_active,
+                    is_managed: !r.is_adopted,
+                })
+                .collect();
+            installs.sort_by(|a, b| compare_versions(&b.version, &a.version));
+            let active = records
+                .iter()
+                .find(|r| r.tool_id.eq_ignore_ascii_case(&id) && r.is_active);
+            ToolOverview {
+                display_name: spec
+                    .map(|s| s.display_name.to_string())
+                    .or_else(|| manifest.map(|m| m.display_name.clone()))
+                    .unwrap_or_else(|| id.clone()),
+                category: spec
+                    .map(|s| s.category.to_string())
+                    .or_else(|| manifest.map(|m| m.category.clone()))
+                    .unwrap_or_else(|| "other".into()),
+                homepage: manifest.and_then(|m| m.homepage.clone()),
+                installable: manifest.is_some(),
+                active_version: active.map(|a| a.version.clone()),
+                active_path: active.map(|a| a.install_path.clone()),
+                shadowed_by: active.and_then(|a| ToolActivator::shadow_check(&id, &a.bin_dir())),
+                installs,
+                id,
+            }
+        })
+        .collect();
+
+    // Installed first, then installable, then the rest; alphabetical inside each group.
+    out.sort_by(|a, b| {
+        let rank = |t: &ToolOverview| (t.installs.is_empty(), !t.installable);
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    out
+}
+
+/// Decode `%XX` escapes and `+` in a query component.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// Background HTTP Dashboard Server.
 pub struct DashboardServer {
     state: DashboardState,
@@ -221,14 +358,43 @@ impl DashboardServer {
     }
 }
 
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read headers + the full `Content-Length` body (requests can exceed one TCP read).
+async fn read_full_request(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if data.len() > MAX_REQUEST_BYTES {
+            return Err(anyhow!("Request too large"));
+        }
+        if let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..header_end]).to_lowercase();
+            let content_length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+    }
+    Ok(data)
+}
+
 async fn handle_connection(mut stream: TcpStream, state: DashboardState) -> Result<()> {
-    let mut buffer = [0u8; 8192];
-    let bytes_read = stream.read(&mut buffer).await?;
-    if bytes_read == 0 {
+    let data = read_full_request(&mut stream).await?;
+    if data.is_empty() {
         return Ok(());
     }
 
-    let request = parse_http_request(&buffer[..bytes_read])?;
+    let request = parse_http_request(&data)?;
 
     // Handle CORS preflight
     let response = if request.method == "OPTIONS" {
@@ -248,7 +414,7 @@ async fn handle_connection(mut stream: TcpStream, state: DashboardState) -> Resu
 }
 
 fn parse_http_request(bytes: &[u8]) -> Result<HttpRequest> {
-    let text = std::str::from_utf8(bytes).map_err(|e| anyhow!("Invalid UTF-8 request: {e}"))?;
+    let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines();
 
     let request_line = lines.next().ok_or_else(|| anyhow!("Empty request"))?;
@@ -276,7 +442,7 @@ fn parse_http_request(bytes: &[u8]) -> Result<HttpRequest> {
     }
 
     let body = if content_length > 0 {
-        if let Some(pos) = text.find("\r\n\r\n") {
+        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let start = pos + 4;
             bytes
                 .get(start..start + content_length)
@@ -303,9 +469,9 @@ fn parse_path_and_query(full_path: &str) -> (String, HashMap<String, String>) {
     if let Some((p, q)) = full_path.split_once('?') {
         for pair in q.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                query_map.insert(k.to_string(), v.to_string());
+                query_map.insert(percent_decode(k), percent_decode(v));
             } else if !pair.is_empty() {
-                query_map.insert(pair.to_string(), String::new());
+                query_map.insert(percent_decode(pair), String::new());
             }
         }
         (p.to_string(), query_map)
@@ -350,6 +516,9 @@ async fn route_request(req: &HttpRequest, state: &DashboardState) -> HttpRespons
                 "profile": active_profile,
                 "services_running": running,
                 "services_total": statuses.len(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "data_dir": AppPaths::data_dir().to_string_lossy(),
+                "elevated": dotnet_windows::is_elevated(),
             });
             HttpResponse::ok_json(&res)
         }
@@ -582,110 +751,190 @@ async fn route_request(req: &HttpRequest, state: &DashboardState) -> HttpRespons
         }
 
         ("GET", "/api/tools") => {
-            let tool_store = state.tool_store.lock().await;
-            let installed: Vec<dotnet_core::installation::InstalledToolRecord> =
-                tool_store.load_all().unwrap_or_default();
-            let manifests = CatalogLoader::load_embedded().unwrap_or_default();
-
-            let mut items: Vec<ToolDashboardItem> = Vec::new();
-            for m in manifests {
-                let inst = installed
-                    .iter()
-                    .find(|i| i.tool_id.eq_ignore_ascii_case(&m.id));
-                items.push(ToolDashboardItem {
-                    id: m.id.clone(),
-                    display_name: m.display_name.clone(),
-                    category: m.category.clone(),
-                    latest_version: m
-                        .versions
-                        .first()
-                        .map(|v| v.version.clone())
-                        .unwrap_or_default(),
-                    is_installed: inst.is_some(),
-                    installed_version: inst.map(|i| i.version.clone()).unwrap_or_default(),
-                });
+            let store = state.tool_store.lock().await.clone();
+            match tokio::task::spawn_blocking(move || tools_overview(&store)).await {
+                Ok(items) => HttpResponse::ok_json(&items),
+                Err(e) => HttpResponse::error(500, &format!("Tool overview failed: {e}")),
             }
-            for inst in installed {
-                if !items
-                    .iter()
-                    .any(|i| i.id.eq_ignore_ascii_case(&inst.tool_id))
-                {
-                    items.push(ToolDashboardItem {
-                        id: inst.tool_id.clone(),
-                        display_name: inst.display_name.clone(),
-                        category: "system".into(),
-                        latest_version: inst.version.clone(),
-                        is_installed: true,
-                        installed_version: inst.version.clone(),
-                    });
-                }
-            }
-
-            HttpResponse::ok_json(&items)
         }
 
-        ("POST", "/api/tools/scan") => {
-            let tool_store = state.tool_store.lock().await;
-            match dotnet_core::installation::AdoptExistingScanner::adopt_all_discovered(&tool_store)
-            {
-                Ok(count) => {
+        ("GET", "/api/tools/versions") => {
+            let id = req.query.get("id").cloned().unwrap_or_default();
+            let refresh = req.query.get("refresh").map(|v| v == "1").unwrap_or(false);
+            let manifest = match CatalogLoader::find_embedded(&id) {
+                Ok(Some(m)) => m,
+                Ok(None) => return HttpResponse::error(404, "This tool has no download catalog"),
+                Err(e) => return HttpResponse::error(500, &format!("Catalog error: {e}")),
+            };
+            let list = RemoteCatalog::list(&manifest, refresh).await;
+            HttpResponse::ok_json(&list)
+        }
+
+        ("POST", "/api/tools/scan") | ("POST", "/api/tools/sync") => {
+            let store = state.tool_store.lock().await.clone();
+            match tokio::task::spawn_blocking(move || run_sync(&store)).await {
+                Ok(Ok(report)) => {
                     state
-                        .add_log(format!("Adopted {count} local tools from system."))
+                        .add_log(format!("[SYNC] Tool discovery: {}", report.summary()))
                         .await;
-                    HttpResponse::ok_msg(&format!("Adopted {count} tools"))
+                    HttpResponse::ok_json(&report)
                 }
-                Err(e) => HttpResponse::error(500, &format!("Scan error: {e}")),
+                Ok(Err(e)) => HttpResponse::error(500, &format!("Sync error: {e}")),
+                Err(e) => HttpResponse::error(500, &format!("Sync task failed: {e}")),
             }
         }
 
         ("POST", "/api/tools/install") => {
-            let id = req.query.get("id").map(|s| s.as_str()).unwrap_or("");
-            let manifest_opt = match CatalogLoader::find_embedded(id) {
-                Ok(m) => m,
+            let id = req.query.get("id").cloned().unwrap_or_default();
+            let version = req.query.get("version").cloned().unwrap_or_default();
+            let activate = req.query.get("activate").map(|v| v == "1").unwrap_or(false);
+
+            let manifest = match CatalogLoader::find_embedded(&id) {
+                Ok(Some(m)) => m,
+                Ok(None) => return HttpResponse::error(404, "Tool not found in catalog"),
                 Err(e) => return HttpResponse::error(500, &format!("Catalog error: {e}")),
             };
-
-            let manifest = match manifest_opt {
-                Some(m) => m,
-                None => return HttpResponse::error(404, "Tool not found in catalog"),
+            let tool_version = if version.is_empty() {
+                RemoteCatalog::list(&manifest, false)
+                    .await
+                    .versions
+                    .into_iter()
+                    .next()
+            } else {
+                RemoteCatalog::find_version(&manifest, &version).await
             };
-
-            let version = match manifest.versions.first() {
-                Some(v) => v.clone(),
-                None => return HttpResponse::error(400, "No versions available in manifest"),
+            let Some(tool_version) = tool_version else {
+                return HttpResponse::error(404, "Requested version not found");
             };
+            if let Some(job) = state.jobs.running_for(&manifest.id, &tool_version.version) {
+                return HttpResponse::ok_json(&job);
+            }
 
-            let tool_store = state.tool_store.lock().await;
-            match ToolInstaller::install(&manifest, &version, &tool_store, |_| {}).await {
-                Ok(_) => {
-                    state
-                        .add_log(format!("Tool '{id}' installed successfully."))
-                        .await;
-                    HttpResponse::ok_msg(&format!("Tool '{id}' installed"))
+            let job = state.jobs.start(
+                &manifest.id,
+                &tool_version.version,
+                &format!("{} {}", manifest.display_name, tool_version.version),
+            );
+            state
+                .add_log(format!(
+                    "[TOOLS] Downloading {} {}...",
+                    manifest.display_name, tool_version.version
+                ))
+                .await;
+
+            let store = state.tool_store.lock().await.clone();
+            let jobs = state.jobs.clone();
+            let task_state = state.clone();
+            let job_id = job.id.clone();
+            tokio::spawn(async move {
+                let progress_jobs = jobs.clone();
+                let progress_id = job_id.clone();
+                let result =
+                    ToolInstaller::install(&manifest, &tool_version, &store, activate, move |p| {
+                        progress_jobs.progress(&progress_id, p)
+                    })
+                    .await;
+                match result {
+                    Ok(path) => {
+                        let msg = format!(
+                            "{} {} installed to {}",
+                            manifest.display_name,
+                            tool_version.version,
+                            path.display()
+                        );
+                        task_state.add_log(format!("[TOOLS] {msg}")).await;
+                        jobs.finish(&job_id, Ok(msg));
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "{} {} failed: {e}",
+                            manifest.display_name, tool_version.version
+                        );
+                        task_state.add_log(format!("[TOOLS] {msg}")).await;
+                        jobs.finish(&job_id, Err(msg));
+                    }
                 }
-                Err(e) => HttpResponse::error(500, &format!("Tool install error: {e}")),
+            });
+            HttpResponse::ok_json(&job)
+        }
+
+        ("POST", "/api/tools/use") => {
+            let payload: ToolPathPayload = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => return HttpResponse::error(400, &format!("Invalid JSON payload: {e}")),
+            };
+            let store = state.tool_store.lock().await.clone();
+            let (id, path) = (payload.id.clone(), payload.path.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                ToolActivator::activate(&store, &id, &path, true)
+            })
+            .await;
+            match result {
+                Ok(Ok(outcome)) => {
+                    if outcome.tool_id.eq_ignore_ascii_case("php") {
+                        // PHP config screens follow the newly active PHP.
+                        *state.php_config_manager.lock().await = PhpConfigManager::new();
+                    }
+                    state
+                        .add_log(format!(
+                            "[TOOLS] Switched {} to {} ({}).",
+                            outcome.tool_id, outcome.version, outcome.install_path
+                        ))
+                        .await;
+                    HttpResponse::ok_json(&outcome)
+                }
+                Ok(Err(e)) => HttpResponse::error(500, &format!("Switch failed: {e}")),
+                Err(e) => HttpResponse::error(500, &format!("Switch task failed: {e}")),
             }
         }
 
         ("POST", "/api/tools/uninstall") => {
-            let id = req.query.get("id").map(|s| s.as_str()).unwrap_or("");
-            let tool_store = state.tool_store.lock().await;
-            let record_opt = match tool_store.get_active_tool(id) {
-                Ok(r) => r,
+            let payload: ToolPathPayload = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => return HttpResponse::error(400, &format!("Invalid JSON payload: {e}")),
+            };
+            let store = state.tool_store.lock().await.clone();
+            let record = match store.find_by_path(&payload.id, &payload.path) {
+                Ok(Some(r)) => r,
+                Ok(None) => return HttpResponse::error(404, "Installed version not found"),
                 Err(e) => return HttpResponse::error(500, &format!("Tool query error: {e}")),
             };
-
-            let record = match record_opt {
-                Some(r) => r,
-                None => return HttpResponse::error(404, "Installed tool not found"),
-            };
-
-            match ToolInstaller::uninstall(&record, &tool_store) {
-                Ok(_) => {
-                    state.add_log(format!("Tool '{id}' uninstalled.")).await;
-                    HttpResponse::ok_msg(&format!("Tool '{id}' uninstalled"))
+            let label = format!("{} {}", record.display_name, record.version);
+            match tokio::task::spawn_blocking(move || ToolInstaller::uninstall(&record, &store))
+                .await
+            {
+                Ok(Ok(())) => {
+                    state.add_log(format!("[TOOLS] Uninstalled {label}.")).await;
+                    HttpResponse::ok_msg(&format!("{label} uninstalled"))
                 }
-                Err(e) => HttpResponse::error(500, &format!("Tool uninstall error: {e}")),
+                Ok(Err(e)) => HttpResponse::error(400, &format!("{e}")),
+                Err(e) => HttpResponse::error(500, &format!("Uninstall task failed: {e}")),
+            }
+        }
+
+        ("GET", "/api/jobs") => HttpResponse::ok_json(&state.jobs.list()),
+
+        ("GET", "/api/env") => {
+            let store = state.tool_store.lock().await.clone();
+            match EnvScope::write_scripts(&store) {
+                Ok(scripts) => HttpResponse::ok_json(&scripts),
+                Err(e) => HttpResponse::error(500, &format!("Env script error: {e}")),
+            }
+        }
+
+        ("POST", "/api/env/terminal") => {
+            let store = state.tool_store.lock().await.clone();
+            let cwd = req
+                .query
+                .get("cwd")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir());
+            match EnvScope::open_terminal(&store, cwd.as_deref()) {
+                Ok(()) => {
+                    state.add_log("[ENV] Opened Dotnet terminal.").await;
+                    HttpResponse::ok_msg("Terminal opened")
+                }
+                Err(e) => HttpResponse::error(500, &format!("Failed to open terminal: {e}")),
             }
         }
 
@@ -1032,6 +1281,31 @@ mod tests {
     }
 
     #[test]
+    fn test_percent_decode_query() {
+        let raw = b"POST /api/hosts/delete?hostname=my%20site.test&x=a+b HTTP/1.1\r\n\r\n";
+        let req = parse_http_request(raw).unwrap();
+        assert_eq!(req.query.get("hostname").unwrap(), "my site.test");
+        assert_eq!(req.query.get("x").unwrap(), "a b");
+        assert_eq!(percent_decode("C%3A%5Ctools%5Cnode"), "C:\\tools\\node");
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[tokio::test]
+    async fn test_tools_overview_lists_specs() {
+        let state = create_test_dashboard_state();
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/api/tools".to_string(),
+            ..Default::default()
+        };
+        let res = route_request(&req, &state).await;
+        assert_eq!(res.status_code, 200);
+        let body = String::from_utf8(res.body).unwrap();
+        assert!(body.contains("\"id\":\"node\""));
+        assert!(body.contains("\"installable\":true"));
+    }
+
+    #[test]
     fn test_http_response_bytes() {
         let res = HttpResponse::ok_msg("hello world");
         let bytes = res.to_bytes();
@@ -1187,6 +1461,7 @@ mod tests {
             tool_store,
             php_config_manager,
             logs: Arc::new(Mutex::new(Vec::new())),
+            jobs: JobRegistry::default(),
             port: 4040,
             event_loop_proxy: None,
         }

@@ -1,10 +1,25 @@
 # Dotnet Rust Release Packaging Script (PowerShell)
 # Compiles, verifies, and packages self-contained release artifacts.
 
+param(
+    # Release version (defaults to [workspace.package] version in Cargo.toml).
+    [string]$Version = "",
+    # Skip Start Menu shortcut / autostart registration (always skipped on CI).
+    [switch]$NoSystemIntegration
+)
+
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
+
+if (-not $Version) {
+    $cargo = Get-Content (Join-Path $RootDir "Cargo.toml") -Raw
+    if ($cargo -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') { $Version = $Matches[1] } else { $Version = "0.0.0" }
+}
+$IsCi = [bool]$env:CI -or [bool]$env:GITHUB_ACTIONS
+if ($IsCi) { $NoSystemIntegration = $true }
+Write-Host "Packaging Dotnet v$Version" -ForegroundColor Cyan
 
 Write-Host "==========================================" -ForegroundColor Cyan
 Write-Host "  Dotnet Rust Native - Release Packaging" -ForegroundColor Cyan
@@ -88,7 +103,8 @@ if (Test-Path (Join-Path $RootDir "LICENSE")) {
     Copy-Item (Join-Path $RootDir "LICENSE") -Destination $DistDir
 }
 
-# Register Start Menu shortcut for Windows Search integration
+# Register Start Menu shortcut for Windows Search integration (local packaging only)
+if (-not $NoSystemIntegration) {
 try {
     $ProgramsDir = [Environment]::GetFolderPath("Programs")
     if (-not (Test-Path $ProgramsDir)) {
@@ -139,9 +155,10 @@ try {
 } catch {
     Write-Warning "Could not register Startup autostart: $_"
 }
+}
 
 # 4. Generate zip archive
-$ZipFile = Join-Path $RootDir "dist\Dotnet-Rust-v0.1.0-win-x64.zip"
+$ZipFile = Join-Path $RootDir "dist\Dotnet-v$Version-win-x64.zip"
 if (Test-Path $ZipFile) {
     Remove-Item -Force $ZipFile
 }

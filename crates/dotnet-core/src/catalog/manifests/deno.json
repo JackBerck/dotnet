@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "deno",
+  "displayName": "Deno",
+  "category": "language",
+  "homepage": "https://deno.com/",
+  "license": "MIT",
+  "platforms": [
+    "win-x64"
+  ],
+  "prerequisites": [],
+  "allowedHosts": [
+    "github.com",
+    "objects.githubusercontent.com"
+  ],
+  "versions": [],
+  "layout": {
+    "binDirs": [
+      "."
+    ],
+    "envVars": {}
+  },
+  "postInstall": [],
+  "verify": {
+    "command": "deno.exe",
+    "args": [
+      "--version"
+    ],
+    "expectRegex": "^deno"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "mailpit",
+  "displayName": "Mailpit",
+  "category": "utility",
+  "homepage": "https://mailpit.axllent.org/",
+  "license": "MIT",
+  "platforms": [
+    "win-x64"
+  ],
+  "prerequisites": [],
+  "allowedHosts": [
+    "github.com",
+    "objects.githubusercontent.com"
+  ],
+  "versions": [],
+  "layout": {
+    "binDirs": [
+      "."
+    ],
+    "envVars": {}
+  },
+  "postInstall": [],
+  "verify": {
+    "command": "mailpit.exe",
+    "args": [
+      "version"
+    ],
+    "expectRegex": "mailpit"
+  },
+  "allowUnverified": true
+}

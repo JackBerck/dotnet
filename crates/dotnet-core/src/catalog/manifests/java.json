@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "java",
+  "displayName": "Java (Temurin JDK)",
+  "category": "language",
+  "homepage": "https://adoptium.net/",
+  "license": "GPL-2.0-with-classpath-exception",
+  "platforms": [
+    "win-x64"
+  ],
+  "prerequisites": [],
+  "allowedHosts": [
+    "github.com",
+    "api.adoptium.net",
+    "objects.githubusercontent.com"
+  ],
+  "versions": [],
+  "layout": {
+    "binDirs": [
+      "bin"
+    ],
+    "envVars": {}
+  },
+  "postInstall": [],
+  "verify": {
+    "command": "java.exe",
+    "args": [
+      "-version"
+    ],
+    "expectRegex": "version"
+  }
+}

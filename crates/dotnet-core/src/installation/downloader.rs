@@ -44,6 +44,9 @@ impl ToolDownloader {
     }
 
     /// Download tool archive or binary with streaming SHA-256 verification and caching.
+    ///
+    /// An empty `expected_sha256` skips verification (the caller decides whether that is
+    /// acceptable); such downloads are cached under a URL-derived name.
     pub async fn download<F>(
         url: &str,
         expected_sha256: &str,
@@ -55,14 +58,27 @@ impl ToolDownloader {
     {
         let validated_url = Self::validate_url(url, allowed_hosts)?;
         let expected_hash = expected_sha256.trim().to_lowercase();
+        let verify = !expected_hash.is_empty();
 
         let downloads_dir = AppPaths::get_path("downloads");
         fs::create_dir_all(&downloads_dir)?;
 
-        let final_path = downloads_dir.join(format!("{expected_hash}.bin"));
+        let cache_name = if verify {
+            format!("{expected_hash}.bin")
+        } else {
+            let url_hash = format!("{:x}", Sha256::digest(url.as_bytes()));
+            format!("unverified-{}.bin", &url_hash[..32])
+        };
+        let final_path = downloads_dir.join(&cache_name);
+
+        if !verify && final_path.exists() {
+            tracing::warn!("Using cached UNVERIFIED download: {}", final_path.display());
+            progress_cb(100.0);
+            return Ok(final_path);
+        }
 
         // Check if verified cached file exists
-        if final_path.exists() {
+        if verify && final_path.exists() {
             if Self::verify_file_sha256(&final_path, &expected_hash)? {
                 tracing::info!("Using cached verified download: {}", final_path.display());
                 progress_cb(100.0);
@@ -71,14 +87,16 @@ impl ToolDownloader {
             let _ = fs::remove_file(&final_path);
         }
 
-        let part_filename = format!("{expected_hash}.part.{}", std::process::id());
+        let part_filename = format!("{cache_name}.part.{}", std::process::id());
         let part_path = downloads_dir.join(part_filename);
 
         tracing::info!("Starting download: {validated_url}");
 
         let client = reqwest::Client::builder()
             .use_rustls_tls()
-            .timeout(std::time::Duration::from_secs(600))
+            .user_agent(concat!("Dotnet-DevManager/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(1800))
             .build()?;
 
         let mut response = client.get(validated_url).send().await?;
@@ -109,7 +127,7 @@ impl ToolDownloader {
 
         let computed_hash = format!("{:x}", hasher.finalize());
 
-        if computed_hash != expected_hash {
+        if verify && computed_hash != expected_hash {
             let _ = fs::remove_file(&part_path);
             return Err(CoreError::Validation(format!(
                 "SHA-256 verification failed for {url}! Expected: {expected_hash}, Computed: {computed_hash}"
@@ -122,7 +140,14 @@ impl ToolDownloader {
         }
         fs::rename(&part_path, &final_path)?;
 
-        tracing::info!("Download and SHA-256 verified: {}", final_path.display());
+        if verify {
+            tracing::info!("Download and SHA-256 verified: {}", final_path.display());
+        } else {
+            tracing::warn!(
+                "Download completed WITHOUT checksum (sha256 {computed_hash}): {}",
+                final_path.display()
+            );
+        }
         progress_cb(100.0);
         Ok(final_path)
     }

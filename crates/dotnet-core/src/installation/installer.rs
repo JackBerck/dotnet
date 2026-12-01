@@ -1,15 +1,15 @@
-//! Tool installer orchestrating download, safe extraction, junction creation, and PATH management.
+//! Tool installer orchestrating download, safe extraction, registration and activation.
 
-use crate::environment::PathEditor;
+use crate::catalog::RemoteCatalog;
+use crate::discovery::compare_versions;
 use crate::error::{CoreError, Result};
+use crate::installation::activator::ToolActivator;
 use crate::installation::downloader::ToolDownloader;
 use crate::installation::extractor::SafeExtractor;
-use crate::installation::junction::JunctionManager;
 use crate::installation::post_install::PostInstallRunner;
 use crate::installation::store::{InstalledToolRecord, InstalledToolStore};
 use crate::models::{ToolManifest, ToolVersion};
 use crate::persistence::AppPaths;
-use dotnet_windows::{get_user_path, set_user_path};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,10 +22,14 @@ impl ToolInstaller {
     }
 
     /// Install a tool version from manifest.
+    ///
+    /// The new version becomes active when `activate` is true or when the tool has no active
+    /// version yet. Progress is reported in percent (0–100).
     pub async fn install<F>(
         manifest: &ToolManifest,
         version: &ToolVersion,
         store: &InstalledToolStore,
+        activate: bool,
         mut progress_cb: F,
     ) -> Result<PathBuf>
     where
@@ -33,97 +37,118 @@ impl ToolInstaller {
     {
         let root = Self::tools_root();
         let target_dir = root.join(&manifest.id).join(&version.version);
-        let current_junction = root.join(&manifest.id).join("current");
-        let staging_id = format!("staging_{}_{}", manifest.id, std::process::id());
+        let staging_id = format!(
+            "staging_{}_{}_{}",
+            manifest.id,
+            version.version,
+            std::process::id()
+        );
         let staging_dir = root.join(".staging").join(staging_id);
-
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
         fs::create_dir_all(&staging_dir)?;
 
-        // 1. Download
-        let archive_path = match version.source.source_type.as_str() {
-            "zip" | "archive" => {
-                ToolDownloader::download(
-                    &version.source.url,
-                    &version.source.sha256,
-                    &manifest.allowed_hosts,
-                    |p| progress_cb(p * 0.7), // 0% - 70%
-                )
-                .await?
-            }
-            "adopt" => {
-                return Err(CoreError::Validation(
-                    "Adopt source type must be handled via adoption scanner".into(),
-                ));
-            }
-            other => {
+        let result = async {
+            // 0. Resolve checksum (lazily for live catalogs).
+            let sha = RemoteCatalog::resolve_checksum(&version.source)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("Checksum lookup failed for {}: {e}", version.source.url);
+                    None
+                })
+                .unwrap_or_default();
+            if sha.is_empty() && !manifest.allow_unverified {
                 return Err(CoreError::Validation(format!(
-                    "Unsupported source type: {other}"
+                    "No SHA-256 checksum available for {} {} - refusing unverified download",
+                    manifest.display_name, version.version
                 )));
             }
-        };
 
-        // 2. Extract to staging
-        SafeExtractor::extract_zip(
-            &archive_path,
-            &staging_dir,
-            version.source.strip_root,
-            crate::installation::extractor::DEFAULT_MAX_UNCOMPRESSED_BYTES,
-            |p| progress_cb(70.0 + p * 0.2), // 70% - 90%
-        )?;
+            // 1. Download (0% - 70%)
+            let archive_path =
+                ToolDownloader::download(&version.source.url, &sha, &manifest.allowed_hosts, |p| {
+                    progress_cb(p * 0.7)
+                })
+                .await?;
 
-        // 3. Post-install hooks
-        PostInstallRunner::run(manifest, &staging_dir)?;
+            // 2. Extract / place (70% - 90%)
+            match version.source.source_type.as_str() {
+                "zip" | "archive" => SafeExtractor::extract_zip(
+                    &archive_path,
+                    &staging_dir,
+                    version.source.strip_root,
+                    crate::installation::extractor::DEFAULT_MAX_UNCOMPRESSED_BYTES,
+                    |p| progress_cb(70.0 + p * 0.2),
+                )?,
+                "single-file" => {
+                    let name = version
+                        .source
+                        .file_name
+                        .clone()
+                        .or_else(|| version.source.url.rsplit('/').next().map(str::to_string))
+                        .unwrap_or_else(|| format!("{}.bin", manifest.id));
+                    SafeExtractor::install_single_file(&archive_path, &staging_dir, &name)?;
+                }
+                other => {
+                    return Err(CoreError::Validation(format!(
+                        "Unsupported source type: {other}"
+                    )))
+                }
+            }
+            progress_cb(90.0);
+
+            // 3. Post-install hooks
+            PostInstallRunner::run(manifest, &staging_dir)?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = result {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
 
         // 4. Move staging to target directory
         if target_dir.exists() {
-            let _ = fs::remove_dir_all(&target_dir);
+            fs::remove_dir_all(&target_dir)?;
         }
         if let Some(parent) = target_dir.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::rename(&staging_dir, &target_dir)?;
 
-        // 5. Update 'current' junction
-        let _ = JunctionManager::create_or_update_junction(&current_junction, &target_dir);
-
-        // 6. Update Windows User PATH
-        let mut added_paths = Vec::new();
-        if let Ok(current_user_path) = get_user_path() {
-            let mut updated_path = current_user_path;
-
-            for bin_rel in &manifest.layout.bin_dirs {
-                let bin_full = if current_junction.exists() {
-                    current_junction.join(bin_rel)
-                } else {
-                    target_dir.join(bin_rel)
-                };
-
-                let bin_str = bin_full.to_string_lossy().to_string();
-                updated_path = PathEditor::add_path(&updated_path, &bin_str, true);
-                added_paths.push(bin_str);
-            }
-
-            let _ = set_user_path(&updated_path);
-        }
-
-        // 7. Register in tool store
+        // 5. Register in tool store
+        let bin_subdir = manifest
+            .layout
+            .bin_dirs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ".".into());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let install_path = target_dir.to_string_lossy().to_string();
+        let had_active = store.get_active_tool(&manifest.id)?.is_some();
 
-        let record = InstalledToolRecord {
+        store.register_tool(InstalledToolRecord {
             tool_id: manifest.id.clone(),
             display_name: manifest.display_name.clone(),
             version: version.version.clone(),
-            install_path: target_dir.to_string_lossy().to_string(),
+            install_path: install_path.clone(),
             is_adopted: false,
-            is_active: true,
-            added_path_entries: added_paths,
+            is_active: false,
+            added_path_entries: Vec::new(),
             installed_at_secs: now,
-        };
+            bin_subdir,
+            source: "dotnet".into(),
+        })?;
 
-        store.register_tool(record)?;
+        // 6. Activate (junction + PATH + env scripts)
+        if activate || !had_active {
+            ToolActivator::activate(store, &manifest.id, &install_path, true)?;
+        }
 
         progress_cb(100.0);
         tracing::info!(
@@ -135,33 +160,51 @@ impl ToolInstaller {
         Ok(target_dir)
     }
 
-    /// Uninstall an installed tool version.
+    /// Uninstall a Dotnet-managed tool version. Adopted (system) installs are never deleted.
     pub fn uninstall(record: &InstalledToolRecord, store: &InstalledToolStore) -> Result<()> {
-        // 1. Remove added PATH entries
-        if let Ok(current_path) = get_user_path() {
-            let mut updated = current_path;
-            for path in &record.added_path_entries {
-                updated = PathEditor::remove_path(&updated, path);
-            }
-            let _ = set_user_path(&updated);
+        if record.is_adopted {
+            return Err(CoreError::Validation(format!(
+                "{} {} at '{}' was not installed by Dotnet. Remove it with its own installer \
+                 (nvm, scoop, Laragon, ...); Dotnet will drop it on the next sync.",
+                record.display_name, record.version, record.install_path
+            )));
         }
 
-        // 2. Delete junction if active
-        if !record.is_adopted {
-            let junction = Self::tools_root().join(&record.tool_id).join("current");
-            let _ = JunctionManager::delete_junction(junction);
+        let install_path = Path::new(&record.install_path);
+        let tools_root = Self::tools_root();
+        if !install_path.starts_with(&tools_root) {
+            return Err(CoreError::Validation(format!(
+                "Refusing to delete '{}' outside the Dotnet tools directory",
+                record.install_path
+            )));
+        }
 
-            // 3. Delete directory
-            let install_path = Path::new(&record.install_path);
-            if install_path.exists() {
-                let _ = fs::remove_dir_all(install_path);
+        if record.is_active {
+            // Detach the junction before deleting the target.
+            let _ = crate::installation::JunctionManager::delete_junction(
+                ToolActivator::current_link(&record.tool_id),
+            );
+        }
+        if install_path.exists() {
+            fs::remove_dir_all(install_path)?;
+        }
+        store.unregister_path(&record.tool_id, &record.install_path)?;
+
+        // Re-activate the newest remaining version, or clean up entirely.
+        if record.is_active {
+            let remaining = store.get_tool_versions(&record.tool_id)?;
+            match remaining
+                .iter()
+                .max_by(|a, b| compare_versions(&a.version, &b.version))
+            {
+                Some(next) => {
+                    ToolActivator::activate(store, &record.tool_id, &next.install_path, true)?;
+                }
+                None => ToolActivator::deactivate(store, &record.tool_id)?,
             }
         }
 
-        // 4. Unregister from store
-        store.unregister_tool(&record.tool_id, &record.version)?;
         tracing::info!("Uninstalled {} v{}", record.display_name, record.version);
-
         Ok(())
     }
 }

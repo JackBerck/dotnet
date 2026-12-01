@@ -205,13 +205,22 @@ impl AppServiceManager {
     pub fn resolve_binary_path(&self, service: &DevServiceDescriptor) -> Option<PathBuf> {
         let bin_name = service.binary_name.as_deref()?;
 
-        // 1. Check InstalledToolStore (records from adopt_scanner or tool installer)
+        // 1. Active version from the InstalledToolStore (discovery sync or tool installer).
+        //    Services map onto tool ids (php-cgi runs from the active PHP).
+        let tool_id = match service.id.as_str() {
+            "php-cgi" => "php",
+            other => other,
+        };
         if let Ok(Some(tool)) =
-            dotnet_core::installation::store::InstalledToolStore::new().get_active_tool(&service.id)
+            dotnet_core::installation::store::InstalledToolStore::new().get_active_tool(tool_id)
         {
             let p = PathBuf::from(&tool.install_path);
             if p.is_file() {
                 return Some(p);
+            }
+            let cand_active_bin = tool.bin_dir().join(bin_name);
+            if cand_active_bin.is_file() {
+                return Some(cand_active_bin);
             }
             let cand = p.join(bin_name);
             if cand.is_file() {

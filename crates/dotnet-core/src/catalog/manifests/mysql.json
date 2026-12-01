@@ -5,27 +5,67 @@
   "category": "database",
   "homepage": "https://dev.mysql.com/",
   "license": "GPL-2.0",
-  "platforms": ["win-x64"],
-  "prerequisites": ["vcredist-2015-2022-x64"],
-  "allowedHosts": ["dev.mysql.com", "cdn.mysql.com"],
+  "platforms": [
+    "win-x64"
+  ],
+  "prerequisites": [
+    "vcredist-2015-2022-x64"
+  ],
+  "allowedHosts": [
+    "dev.mysql.com",
+    "cdn.mysql.com",
+    "downloads.mysql.com"
+  ],
   "versions": [
     {
       "version": "8.4.4",
+      "variant": "winx64",
       "source": {
         "type": "zip",
-        "url": "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.4-winx64.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "url": "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.4-winx64.zip",
+        "sha256": "",
         "stripRoot": true
-      }
+      },
+      "channel": "8.4 LTS",
+      "lts": true
+    },
+    {
+      "version": "8.4.3",
+      "variant": "winx64",
+      "source": {
+        "type": "zip",
+        "url": "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.3-winx64.zip",
+        "sha256": "",
+        "stripRoot": true
+      },
+      "channel": "8.4 LTS",
+      "lts": true
+    },
+    {
+      "version": "8.0.40",
+      "variant": "winx64",
+      "source": {
+        "type": "zip",
+        "url": "https://cdn.mysql.com/archives/mysql-8.0/mysql-8.0.40-winx64.zip",
+        "sha256": "",
+        "stripRoot": true
+      },
+      "channel": "8.0"
     }
   ],
   "layout": {
-    "binDirs": ["bin"],
+    "binDirs": [
+      "bin"
+    ],
     "envVars": {}
   },
   "verify": {
     "command": "bin/mysqld.exe",
-    "args": ["--version"],
+    "args": [
+      "--version"
+    ],
     "expectRegex": "mysqld"
-  }
+  },
+  "allowUnverified": true,
+  "postInstall": []
 }

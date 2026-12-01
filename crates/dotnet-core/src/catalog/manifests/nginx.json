@@ -5,29 +5,51 @@
   "category": "web-server",
   "homepage": "https://nginx.org/",
   "license": "2-clause-BSD",
-  "platforms": ["win-x64"],
+  "platforms": [
+    "win-x64"
+  ],
   "prerequisites": [],
-  "allowedHosts": ["nginx.org"],
+  "allowedHosts": [
+    "nginx.org"
+  ],
   "versions": [
     {
+      "version": "1.28.0",
+      "variant": "win32",
+      "source": {
+        "type": "zip",
+        "url": "https://nginx.org/download/nginx-1.28.0.zip",
+        "sha256": "",
+        "stripRoot": true
+      },
+      "channel": "Stable",
+      "lts": true
+    },
+    {
       "version": "1.26.3",
-      "variant": "win",
+      "variant": "win32",
       "source": {
         "type": "zip",
         "url": "https://nginx.org/download/nginx-1.26.3.zip",
-        "sha256": "4bcfefbb59d332aa6c38260b0fc3aa8cce06c9e099ff866085a805f1dfdbd65e",
+        "sha256": "",
         "stripRoot": true
-      }
+      },
+      "channel": "Legacy stable"
     }
   ],
   "layout": {
-    "binDirs": ["."],
+    "binDirs": [
+      "."
+    ],
     "envVars": {}
   },
   "postInstall": [],
   "verify": {
     "command": "nginx.exe",
-    "args": ["-v"],
+    "args": [
+      "-v"
+    ],
     "expectRegex": "nginx version"
-  }
+  },
+  "allowUnverified": true
 }

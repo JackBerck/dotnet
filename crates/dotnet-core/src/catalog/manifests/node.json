@@ -5,9 +5,13 @@
   "category": "language",
   "homepage": "https://nodejs.org/",
   "license": "MIT",
-  "platforms": ["win-x64"],
+  "platforms": [
+    "win-x64"
+  ],
   "prerequisites": [],
-  "allowedHosts": ["nodejs.org"],
+  "allowedHosts": [
+    "nodejs.org"
+  ],
   "versions": [
     {
       "version": "22.14.0",
@@ -15,19 +19,25 @@
       "source": {
         "type": "zip",
         "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip",
-        "sha256": "f51a44e5904ef23a07675f2ee1df149b1ff5bc39ca0f9b6eef760c4aa30560b4",
+        "sha256": "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217",
         "stripRoot": true
-      }
+      },
+      "lts": true,
+      "channel": "LTS (Jod)"
     }
   ],
   "layout": {
-    "binDirs": ["."],
+    "binDirs": [
+      "."
+    ],
     "envVars": {}
   },
   "postInstall": [],
   "verify": {
     "command": "node.exe",
-    "args": ["-v"],
+    "args": [
+      "-v"
+    ],
     "expectRegex": "^v(\\d+\\.\\d+\\.\\d+)"
   }
 }

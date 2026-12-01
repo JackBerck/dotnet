@@ -5,27 +5,63 @@
   "category": "database",
   "homepage": "https://www.postgresql.org/",
   "license": "PostgreSQL",
-  "platforms": ["win-x64"],
-  "prerequisites": ["vcredist-2015-2022-x64"],
-  "allowedHosts": ["get.enterprisedb.com"],
+  "platforms": [
+    "win-x64"
+  ],
+  "prerequisites": [
+    "vcredist-2015-2022-x64"
+  ],
+  "allowedHosts": [
+    "get.enterprisedb.com"
+  ],
   "versions": [
     {
       "version": "17.2",
+      "variant": "win-x64",
       "source": {
         "type": "zip",
         "url": "https://get.enterprisedb.com/postgresql/postgresql-17.2-1-windows-x64-binaries.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "",
         "stripRoot": true
-      }
+      },
+      "channel": "17"
+    },
+    {
+      "version": "16.6",
+      "variant": "win-x64",
+      "source": {
+        "type": "zip",
+        "url": "https://get.enterprisedb.com/postgresql/postgresql-16.6-1-windows-x64-binaries.zip",
+        "sha256": "",
+        "stripRoot": true
+      },
+      "channel": "16"
+    },
+    {
+      "version": "15.10",
+      "variant": "win-x64",
+      "source": {
+        "type": "zip",
+        "url": "https://get.enterprisedb.com/postgresql/postgresql-15.10-1-windows-x64-binaries.zip",
+        "sha256": "",
+        "stripRoot": true
+      },
+      "channel": "15"
     }
   ],
   "layout": {
-    "binDirs": ["bin"],
+    "binDirs": [
+      "bin"
+    ],
     "envVars": {}
   },
   "verify": {
     "command": "bin/postgres.exe",
-    "args": ["--version"],
+    "args": [
+      "--version"
+    ],
     "expectRegex": "postgres"
-  }
+  },
+  "allowUnverified": true,
+  "postInstall": []
 }

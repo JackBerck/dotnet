@@ -46,12 +46,17 @@ enum Commands {
         #[arg(short, long)]
         action: String,
     },
-    /// List, install, or inspect developer tools
+    /// List, sync, install, switch (use) or uninstall developer tool versions.
+    ///
+    /// Actions: list (default), sync, versions, install, use, uninstall, env, terminal
     Tools {
         #[arg(short, long)]
         action: Option<String>,
         #[arg(short, long)]
         id: Option<String>,
+        /// Tool version for install / use / uninstall (defaults to latest for install)
+        #[arg(long = "ver")]
+        ver: Option<String>,
     },
     /// Manage service orchestration profiles (standalone vs docker)
     Profile {
@@ -293,82 +298,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Some(Commands::Tools { action, id }) => {
-            let store = InstalledToolStore::new();
-            let manifests = CatalogLoader::load_embedded()?;
-
-            match action.as_deref() {
-                Some("install") => {
-                    let tool_id = id.ok_or_else(|| {
-                        anyhow::anyhow!("Please provide --id <tool_id> to install")
-                    })?;
-                    let manifest = manifests
-                        .into_iter()
-                        .find(|m| m.id.eq_ignore_ascii_case(&tool_id))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Tool '{}' not found in catalog", tool_id)
-                        })?;
-                    let version = manifest
-                        .versions
-                        .first()
-                        .ok_or_else(|| anyhow::anyhow!("No version available for {}", tool_id))?;
-
-                    println!(
-                        "Installing {} v{}...",
-                        manifest.display_name, version.version
-                    );
-                    ToolInstaller::install(&manifest, version, &store, |pct| {
-                        print!(
-                            "\rProgress: [{:<20}] {:.1}%",
-                            "=".repeat((pct / 5.0) as usize),
-                            pct
-                        );
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
-                    })
-                    .await?;
-                    println!("\nInstallation complete.");
-                }
-                Some("uninstall") => {
-                    let tool_id = id.ok_or_else(|| {
-                        anyhow::anyhow!("Please provide --id <tool_id> to uninstall")
-                    })?;
-                    if let Some(record) = store.get_active_tool(&tool_id)? {
-                        println!(
-                            "Uninstalling {} v{}...",
-                            record.display_name, record.version
-                        );
-                        ToolInstaller::uninstall(&record, &store)?;
-                        println!("Uninstall complete.");
-                    } else {
-                        println!("Tool '{}' is not installed.", tool_id);
-                    }
-                }
-                Some("adopt") | Some("scan") => {
-                    println!("Memindai developer tools yang terpasang di sistem Windows...");
-                    let count = AdoptExistingScanner::adopt_all_discovered(&store)?;
-                    println!(
-                        "Selesai: {} tool terdeteksi dan diadopsi ke environment Dotnet.",
-                        count
-                    );
-                }
-                _ => {
-                    println!(
-                        "{:<12} {:<32} {:<12} {:<15}",
-                        "ID", "DISPLAY NAME", "CATEGORY", "INSTALLED"
-                    );
-                    println!("{}", "-".repeat(75));
-                    for m in manifests {
-                        let installed_opt = store.get_active_tool(&m.id)?;
-                        let status_str = installed_opt
-                            .map(|i| format!("v{}", i.version))
-                            .unwrap_or_else(|| "Not Installed".into());
-                        println!(
-                            "{:<12} {:<32} {:<12} {:<15}",
-                            m.id, m.display_name, m.category, status_str
-                        );
-                    }
-                }
-            }
+        Some(Commands::Tools { action, id, ver }) => {
+            run_tools_command(action.as_deref(), id, ver).await?;
         }
         Some(Commands::Profile { switch }) => {
             let store = ProfileStore::new();
@@ -779,6 +710,199 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn require_id(id: Option<String>, action: &str) -> anyhow::Result<String> {
+    id.ok_or_else(|| anyhow::anyhow!("Please provide --id <tool_id> to {action}"))
+}
+
+fn find_record_by_version(
+    store: &InstalledToolStore,
+    tool_id: &str,
+    ver: Option<&str>,
+) -> anyhow::Result<dotnet_core::installation::InstalledToolRecord> {
+    let versions = store.get_tool_versions(tool_id)?;
+    let found = match ver {
+        Some(v) => versions
+            .into_iter()
+            .find(|r| r.version.trim_start_matches('v') == v.trim_start_matches('v')),
+        None => versions.into_iter().find(|r| r.is_active),
+    };
+    found.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{tool_id} {} is not installed. Run `dotnet tools --action sync` or install it first.",
+            ver.unwrap_or("(active)")
+        )
+    })
+}
+
+async fn run_tools_command(
+    action: Option<&str>,
+    id: Option<String>,
+    ver: Option<String>,
+) -> anyhow::Result<()> {
+    use dotnet_core::catalog::RemoteCatalog;
+    use dotnet_core::discovery::DiscoverySync;
+    use dotnet_core::environment::EnvScope;
+    use dotnet_core::installation::ToolActivator;
+
+    let store = InstalledToolStore::new();
+
+    match action.unwrap_or("list") {
+        "sync" | "scan" | "adopt" => {
+            println!("Scanning PATH, version managers and common install folders...");
+            let report = DiscoverySync::sync(&store)?;
+            let _ = ToolActivator::ensure_junctions(&store);
+            let _ = EnvScope::write_scripts(&store);
+            for a in &report.added {
+                println!("  + {a}");
+            }
+            for r in &report.removed {
+                println!("  - {r}");
+            }
+            for u in &report.updated {
+                println!("  ~ {u}");
+            }
+            println!("Sync finished: {}", report.summary());
+        }
+        "versions" => {
+            let tool_id = require_id(id, "list versions")?;
+            let manifest = CatalogLoader::find_embedded(&tool_id)?
+                .ok_or_else(|| anyhow::anyhow!("Tool '{tool_id}' has no download catalog"))?;
+            let list = RemoteCatalog::list(&manifest, true).await;
+            let installed = store.get_tool_versions(&tool_id)?;
+            println!(
+                "{} versions ({}){}",
+                manifest.display_name,
+                list.origin,
+                list.error
+                    .as_deref()
+                    .map(|e| format!(" - warning: {e}"))
+                    .unwrap_or_default()
+            );
+            println!("{:<16} {:<22} {:<12}", "VERSION", "CHANNEL", "STATUS");
+            println!("{}", "-".repeat(52));
+            for v in list.versions {
+                let status = installed
+                    .iter()
+                    .find(|r| r.version == v.version)
+                    .map(|r| if r.is_active { "active" } else { "installed" })
+                    .unwrap_or("");
+                println!(
+                    "{:<16} {:<22} {:<12}",
+                    v.version,
+                    v.channel.unwrap_or_default(),
+                    status
+                );
+            }
+        }
+        "install" => {
+            let tool_id = require_id(id, "install")?;
+            let manifest = CatalogLoader::find_embedded(&tool_id)?
+                .ok_or_else(|| anyhow::anyhow!("Tool '{tool_id}' not found in catalog"))?;
+            let version = match ver.as_deref() {
+                Some(v) => RemoteCatalog::find_version(&manifest, v)
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("Version {v} of {tool_id} not found"))?,
+                None => RemoteCatalog::list(&manifest, false)
+                    .await
+                    .versions
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("No versions available for {tool_id}"))?,
+            };
+            println!(
+                "Installing {} v{}...",
+                manifest.display_name, version.version
+            );
+            ToolInstaller::install(&manifest, &version, &store, false, |pct| {
+                print!(
+                    "\rProgress: [{:<20}] {:.1}%",
+                    "=".repeat((pct / 5.0) as usize),
+                    pct
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            })
+            .await?;
+            println!("\nInstallation complete. Switch with `dotnet tools --action use --id <id> --ver <version>`.");
+        }
+        "use" | "switch" => {
+            let tool_id = require_id(id, "switch")?;
+            let v = ver.ok_or_else(|| anyhow::anyhow!("Please provide --ver <version>"))?;
+            let record = find_record_by_version(&store, &tool_id, Some(&v))?;
+            let outcome = ToolActivator::activate(&store, &tool_id, &record.install_path, true)?;
+            println!(
+                "{} {} is now active ({}).",
+                tool_id, outcome.version, outcome.install_path
+            );
+            if let Some(shadow) = outcome.shadowed_by {
+                println!(
+                    "Warning: '{shadow}' comes earlier in the system PATH and still wins in \
+                     regular terminals. Use `dotnet tools --action terminal` for the scoped env."
+                );
+            }
+        }
+        "uninstall" => {
+            let tool_id = require_id(id, "uninstall")?;
+            let record = find_record_by_version(&store, &tool_id, ver.as_deref())?;
+            println!(
+                "Uninstalling {} v{}...",
+                record.display_name, record.version
+            );
+            ToolInstaller::uninstall(&record, &store)?;
+            println!("Uninstall complete.");
+        }
+        "env" => {
+            let scripts = EnvScope::write_scripts(&store)?;
+            println!("cmd:        call \"{}\"", scripts.cmd_script);
+            println!("PowerShell: . \"{}\"", scripts.ps1_script);
+            for e in scripts.entries {
+                println!("  {:<10} {:<14} {}", e.tool_id, e.version, e.dirs.join(";"));
+            }
+        }
+        "terminal" => {
+            EnvScope::open_terminal(&store, None)?;
+            println!("Opened Dotnet terminal.");
+        }
+        _ => {
+            let records = store.load_all()?;
+            let manifests = CatalogLoader::load_embedded()?;
+            println!(
+                "{:<10} {:<14} {:<10} {:<9} PATH",
+                "ID", "VERSION", "SOURCE", "STATUS"
+            );
+            println!("{}", "-".repeat(100));
+            let mut sorted = records.clone();
+            sorted.sort_by(|a, b| {
+                a.tool_id
+                    .cmp(&b.tool_id)
+                    .then(b.is_active.cmp(&a.is_active))
+            });
+            for r in &sorted {
+                println!(
+                    "{:<10} {:<14} {:<10} {:<9} {}",
+                    r.tool_id,
+                    r.version,
+                    r.source,
+                    if r.is_active { "active" } else { "" },
+                    r.install_path
+                );
+            }
+            let missing: Vec<String> = manifests
+                .iter()
+                .filter(|m| {
+                    !records
+                        .iter()
+                        .any(|r| r.tool_id.eq_ignore_ascii_case(&m.id))
+                })
+                .map(|m| m.id.clone())
+                .collect();
+            if !missing.is_empty() {
+                println!("\nInstallable: {}", missing.join(", "));
+            }
+        }
+    }
     Ok(())
 }
 

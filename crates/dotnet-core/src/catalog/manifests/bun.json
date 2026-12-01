@@ -5,9 +5,14 @@
   "category": "language",
   "homepage": "https://bun.sh/",
   "license": "MIT",
-  "platforms": ["win-x64"],
+  "platforms": [
+    "win-x64"
+  ],
   "prerequisites": [],
-  "allowedHosts": ["github.com"],
+  "allowedHosts": [
+    "github.com",
+    "objects.githubusercontent.com"
+  ],
   "versions": [
     {
       "version": "1.2.2",
@@ -15,19 +20,24 @@
       "source": {
         "type": "zip",
         "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.2.2/bun-windows-x64.zip",
-        "sha256": "4ffc9a8db6177ef4f85e3cb128e46927a7c859b9a69092497fcfa7a00f1ad9d4",
-        "stripRoot": true
+        "sha256": "",
+        "stripRoot": true,
+        "checksumUrl": "https://github.com/oven-sh/bun/releases/download/bun-v1.2.2/SHASUMS256.txt"
       }
     }
   ],
   "layout": {
-    "binDirs": ["."],
+    "binDirs": [
+      "."
+    ],
     "envVars": {}
   },
   "postInstall": [],
   "verify": {
     "command": "bun.exe",
-    "args": ["--version"],
+    "args": [
+      "--version"
+    ],
     "expectRegex": "^(\\d+\\.\\d+\\.\\d+)"
   }
 }
