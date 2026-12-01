@@ -423,6 +423,13 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
             <tbody id="env-body"></tbody>
           </table></div>
         </fieldset>
+        <fieldset class="group"><legend>Updates</legend>
+          <p class="sub" style="margin-bottom:8px" id="upd-text">Check GitHub Releases for a newer Dotnet build. Updates are SHA-256 verified.</p>
+          <div style="display:flex; gap:6px; align-items:center">
+            <button class="btn" id="upd-check" onclick="checkUpdate()">Check for Updates</button>
+            <button class="btn default" id="upd-install" style="display:none" onclick="installUpdate()">Install</button>
+          </div>
+        </fieldset>
         <fieldset class="group"><legend>About</legend>
           <dl class="kv">
             <dt>Version</dt><dd id="about-ver">-</dd>
@@ -885,6 +892,36 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     $('about-data').textContent = s.data_dir || '-';
     $('about-elev').textContent = s.elevated ? 'Administrator (no UAC prompts for services and hosts)' : 'Standard user';
     $('about-api').textContent = location.origin;
+  }
+  let pendingUpdate = null;
+  async function checkUpdate() {
+    const txt = $('upd-text'), btn = $('upd-check');
+    btn.disabled = true; txt.textContent = 'Checking for updates...';
+    $('upd-install').style.display = 'none'; pendingUpdate = null;
+    try {
+      const u = await api('/api/update/check');
+      if (u.relation === 'newer') {
+        pendingUpdate = u;
+        txt.textContent = `Version ${u.tag} is available (you have v${u.current}).`;
+        $('upd-install').textContent = 'Install ' + u.tag;
+        $('upd-install').style.display = '';
+      } else {
+        txt.textContent = `You are up to date (v${u.current}).`;
+      }
+    } catch (e) { txt.textContent = e.message; }
+    btn.disabled = false;
+  }
+  async function installUpdate() {
+    if (!pendingUpdate) return;
+    const btn = $('upd-install'), txt = $('upd-text');
+    btn.disabled = true; $('upd-check').disabled = true;
+    txt.textContent = `Downloading and installing ${pendingUpdate.tag}... Dotnet will restart when done.`;
+    try {
+      const d = await api('/api/update/apply', { post: true });
+      txt.textContent = d.message;
+    } catch (e) {
+      txt.textContent = e.message; btn.disabled = false; $('upd-check').disabled = false;
+    }
   }
   function setAutostart(on) { act(`/api/autostart?enable=${on}`, on ? 'Autostart enabled' : 'Autostart disabled'); }
 

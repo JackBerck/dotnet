@@ -1220,6 +1220,60 @@ async fn route_request(req: &HttpRequest, state: &DashboardState) -> HttpRespons
             HttpResponse::ok_msg("Exiting")
         }
 
+        ("GET", "/api/update/check") => {
+            let target = req
+                .query
+                .get("ver")
+                .cloned()
+                .filter(|v| !v.trim().is_empty());
+            match dotnet_core::selfupdate::check(target.as_deref()).await {
+                Ok(info) => {
+                    let mut json = serde_json::to_value(&info).unwrap_or_default();
+                    json["current"] = dotnet_core::selfupdate::CURRENT_VERSION.into();
+                    HttpResponse::ok_json(&json)
+                }
+                Err(e) => HttpResponse::error(502, &format!("Update check failed: {e}")),
+            }
+        }
+
+        ("POST", "/api/update/apply") => {
+            let target = req
+                .query
+                .get("ver")
+                .cloned()
+                .filter(|v| !v.trim().is_empty());
+            let info = match dotnet_core::selfupdate::check(target.as_deref()).await {
+                Ok(i) => i,
+                Err(e) => return HttpResponse::error(502, &format!("Update check failed: {e}")),
+            };
+            if info.relation == "same" {
+                return HttpResponse::error(409, &format!("Already on {}", info.tag));
+            }
+            let dir = match dotnet_core::selfupdate::install_dir() {
+                Ok(d) => d,
+                Err(e) => return HttpResponse::error(500, &e.to_string()),
+            };
+            state
+                .add_log(format!("[UPDATE] Installing {}...", info.tag))
+                .await;
+            match dotnet_core::selfupdate::apply(&info, &dir, |_| {}).await {
+                Ok(n) => {
+                    state
+                        .add_log(format!(
+                            "[UPDATE] Installed {} ({n} files). Restarting...",
+                            info.tag
+                        ))
+                        .await;
+                    restart_app(&dir, state.event_loop_proxy.as_ref());
+                    HttpResponse::ok_msg(&format!("Updated to {}. Restarting...", info.tag))
+                }
+                Err(e) => {
+                    state.add_log(format!("[UPDATE] Failed: {e}")).await;
+                    HttpResponse::error(500, &format!("Update failed: {e}"))
+                }
+            }
+        }
+
         ("GET", "/api/autostart") => {
             let enabled = dotnet_windows::AutostartManager::is_autostart_enabled();
             let res = serde_json::json!({ "enabled": enabled });
@@ -1254,6 +1308,28 @@ async fn route_request(req: &HttpRequest, state: &DashboardState) -> HttpRespons
         }
 
         _ => HttpResponse::error(404, "Endpoint not found"),
+    }
+}
+
+/// Relaunch the (freshly replaced) executable after this process exits, then ask this
+/// process to quit. The delay lets the old instance release the dashboard port first.
+fn restart_app(
+    dir: &Path,
+    proxy: Option<&tao::event_loop::EventLoopProxy<dotnet_windows::tray::TrayEvent>>,
+) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = dir.join("dotnet-app.exe");
+    let _ = std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/C ping -n 4 127.0.0.1 >nul & start \"\" \"{}\" --minimized",
+            exe.display()
+        ))
+        .current_dir(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    if let Some(proxy) = proxy {
+        let _ = proxy.send_event(dotnet_windows::tray::TrayEvent::Exit);
     }
 }
 

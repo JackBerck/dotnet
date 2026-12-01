@@ -66,6 +66,10 @@ fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
 
+    if let Ok(dir) = dotnet_core::selfupdate::install_dir() {
+        dotnet_core::selfupdate::cleanup_old_files(&dir);
+    }
+
     let args = parse_args();
     info!("Parsed CLI arguments: {:?}", args);
 
